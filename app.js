@@ -16,30 +16,34 @@ const state = {
   clarity: 5,
   phLevel: 7.0,
   anodeThickness: 1.0,
-  
+
   // Water Quality Input Parameters
   initialPH: 7.0,           // pH units (4-10)
   initialTurbidity: 100,     // NTU (10-500)
   initialTSS: 150,           // mg/L Total Suspended Solids (10-1000)
+  initialCOD: 500,           // mg/L Chemical Oxygen Demand (50-2000)
   conductivity: 500,         // µS/cm Electrical Conductivity (100-2000)
   initialO2: 6.0,            // mg/L Dissolved Oxygen (0-14)
-  
+
   // Electrode Parameters (for kinetic model)
+  anodeMaterial: 'Al',      // 'Al' or 'Fe'
   electrodeArea: 50,        // cm² (total active surface area of anode)
+  electrodeGap: 1.0,        // cm (distance between anode and cathode)
   electrodeHeight: 10,      // cm (submerged height)
   electrodeWidth: 5,        // cm (electrode width)
-  
+  currentEfficiency: 0.95,  // Faraday efficiency (0.5 to 1.0)
+
   // Treatment time prediction
   estimatedTreatmentTime: 0,
   elapsedTreatmentTime: 0,
   isTreated: false,
-  
+
   // Kinetic model outputs
   chargeLoading: 0,         // C/L (Coulombs per liter)
   currentDensity: 0,        // A/m² (current density)
   aluminumDosage: 0,        // mg/L Al³⁺ released
   targetChargeLoading: 0,   // C/L required for treatment
-  
+
   particles: {
     ions: [],
     flocs: [],
@@ -52,38 +56,33 @@ const state = {
 // KINETIC MODEL CONSTANTS (FROM LITERATURE)
 // ========================================
 const KINETIC_CONSTANTS = {
-  // Faraday constant (C/mol)
-  F: 96485,
-  
-  // Aluminum properties
-  Al_MOLAR_MASS: 26.98,     // g/mol
-  Al_VALENCE: 3,            // electrons transferred
-  
-  // First-order rate constants (L/C) - from EC literature
-  // These are typical values from Hakizimana et al. (2017) and Emamjomeh & Sivakumar (2009)
-  k_turbidity: 0.008,       // L/C - turbidity removal rate constant
-  k_TSS: 0.006,             // L/C - TSS removal rate constant
-  k_COD: 0.004,             // L/C - COD removal (if applicable)
-  
-  // pH model constants (from Kobya et al. 2003)
-  pH_optimal: 7.0,          // Optimal pH for Al coagulation
-  pH_shift_rate: 0.001,     // pH shift per C/L towards neutral
-  
+  // Electrode Material Constants
+  Al_MOLAR_MASS: 26.98,  // g/mol
+  Al_VALENCE: 3,         // z (electrons transferred)
+  Fe_MOLAR_MASS: 55.85,  // g/mol
+  Fe_VALENCE: 2,         // Usually Fe2+ is dominant initially in EC
+  F: 96485,              // Faraday constant (C/mol)
+
+  // Rate Constants (k) for First-Order Kinetics (L/C)
+  k_turbidity: 0.008,    // L/C (Assumed base rate for turbidity removal)
+  k_TSS: 0.006,          // L/C (Assumed base rate for TSS removal)
+  k_COD: 0.004,          // L/C (Assumed base rate for COD removal)
+
+  // Treatment Thresholds (target removal efficiency)
+  target_turbidity_removal: 0.95, // 95% removal
+  target_TSS_removal: 0.90,       // 90% removal
+
+  // Optimal pH parameters
+  Al_pH_optimal: 6.5,    // Optimal pH for Al coagulation (Al(OH)3 sweeping)
+  Fe_pH_optimal: 8.0,    // Optimal pH for Fe coagulation (Fe(OH)2 / Fe(OH)3)
+  pH_shift_rate: 0.005,  // pH shift towards neutral per C/L
+
   // Oxygen model constants
   O2_increase_rate: 0.0005, // mg/L per C/L (from H2 bubble aeration)
   O2_saturation: 9.1,       // mg/L at 20°C
-  
+
   // Conductivity model
   conductivity_loss_rate: 0.00005, // fractional loss per C/L
-  
-  // Treatment thresholds (target removal efficiency)
-  target_turbidity_removal: 0.95,   // 95% removal
-  target_TSS_removal: 0.93,         // 93% removal
-  
-  // Current density range (A/m²) - optimal range from literature
-  j_min: 5,                 // Minimum effective current density
-  j_max: 50,                // Maximum before side reactions dominate
-  j_optimal: 20             // Optimal current density
 };
 
 // Initialize impurities
@@ -120,11 +119,13 @@ function calculateChargeLoading(timeSeconds) {
   return (state.current * timeSeconds) / state.waterVolume;
 }
 
-// Calculate aluminum dosage using Faraday's Law (mg/L)
-function calculateAluminumDosage(timeSeconds) {
-  // m = (I × t × M) / (z × F) in grams
-  const massGrams = (state.current * timeSeconds * KINETIC_CONSTANTS.Al_MOLAR_MASS) / 
-                    (KINETIC_CONSTANTS.Al_VALENCE * KINETIC_CONSTANTS.F);
+// Calculate dosed metal using Faraday's Law (mg/L)
+function calculateDosage(timeSeconds) {
+  // m = (I × t × M) / (z × F) * Efficiency in grams
+  const M = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_MOLAR_MASS : KINETIC_CONSTANTS.Fe_MOLAR_MASS;
+  const z = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_VALENCE : KINETIC_CONSTANTS.Fe_VALENCE;
+
+  const massGrams = (state.current * timeSeconds * M * state.currentEfficiency) / (z * KINETIC_CONSTANTS.F);
   // Convert to mg/L
   return (massGrams * 1000) / state.waterVolume;
 }
@@ -133,15 +134,15 @@ function calculateAluminumDosage(timeSeconds) {
 function calculateTargetChargeLoading() {
   // Using first-order kinetics: C/C₀ = e^(-k×Q)
   // Solving for Q: Q = -ln(1 - removal) / k
-  
+
   // Calculate Q needed for turbidity removal
-  const Q_turbidity = -Math.log(1 - KINETIC_CONSTANTS.target_turbidity_removal) / 
-                      KINETIC_CONSTANTS.k_turbidity;
-  
+  const Q_turbidity = -Math.log(1 - KINETIC_CONSTANTS.target_turbidity_removal) /
+    KINETIC_CONSTANTS.k_turbidity;
+
   // Calculate Q needed for TSS removal
-  const Q_TSS = -Math.log(1 - KINETIC_CONSTANTS.target_TSS_removal) / 
-                KINETIC_CONSTANTS.k_TSS;
-  
+  const Q_TSS = -Math.log(1 - KINETIC_CONSTANTS.target_TSS_removal) /
+    KINETIC_CONSTANTS.k_TSS;
+
   // Use the larger value (limiting factor)
   return Math.max(Q_turbidity, Q_TSS);
 }
@@ -154,11 +155,10 @@ function calculateConcentrationAtQ(initialConc, rateConstant, chargeLoading) {
 
 // pH adjustment factor (affects rate constants)
 function calculatePHEfficiencyFactor() {
-  // Optimal pH is 6.5-7.5 for Al coagulation
-  // Efficiency decreases as pH deviates from optimal
-  const deviation = Math.abs(state.initialPH - KINETIC_CONSTANTS.pH_optimal);
-  // Efficiency drops by ~10% for each pH unit away from optimal
-  return Math.max(0.5, 1 - (deviation * 0.1));
+  const optimal_pH = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_pH_optimal : KINETIC_CONSTANTS.Fe_pH_optimal;
+  const deviation = Math.abs(state.initialPH - optimal_pH);
+  // Efficiency drops by ~15% for every pH unit away from optimal
+  return Math.max(0.4, 1.0 - (deviation * 0.15));
 }
 
 // Conductivity efficiency factor
@@ -173,58 +173,65 @@ function calculateConductivityEfficiencyFactor() {
 }
 
 function calculateTreatmentTime() {
-  // ========================================
-  // KINETIC MODEL CALCULATION
-  // ========================================
-  
-  // Step 1: Calculate current density
-  const currentDensity = calculateCurrentDensity();
-  
-  // Step 2: Calculate target charge loading for treatment completion
+  // Step 1: Calculate base target charge loading based on generic constants
   const baseTargetQ = calculateTargetChargeLoading();
-  
-  // Step 3: Apply efficiency factors based on water quality
+
+  // Step 2: Apply efficiency factors
+  const currentDensity = calculateCurrentDensity();
   const phEfficiency = calculatePHEfficiencyFactor();
   const conductivityEfficiency = calculateConductivityEfficiencyFactor();
-  
+
   // Adjust rate constants based on initial pollutant load
-  // Higher initial turbidity requires more Al dosage per unit removal
+  // Higher initial turbidity requires more dosage per unit removal
   const turbidityLoadFactor = 1 + Math.log10(state.initialTurbidity / 50);
   const tssLoadFactor = 1 + Math.log10(state.initialTSS / 100);
   const loadFactor = Math.max(turbidityLoadFactor, tssLoadFactor);
-  
-  // Effective target charge loading
-  state.targetChargeLoading = baseTargetQ * loadFactor / (phEfficiency * conductivityEfficiency);
-  
+
+  // Effective target charge loading (requires more charge if inefficient)
+  state.targetChargeLoading = baseTargetQ * loadFactor / (phEfficiency * conductivityEfficiency * state.currentEfficiency);
+
+  // Step 3: Dynamic Voltage Calculation
+  // V = E_cell + I * R_cell + Overpotentials
+  // Empirical approximation: Baseline + (Gap * Current) / Conductivity
+  const baseCellPotential = state.anodeMaterial === 'Al' ? 1.66 : 1.2; // roughly standard potentials
+  const overpotential = 1.0;
+  const gapCm = state.electrodeGap;
+  const conductivityMsCm = state.conductivity / 1000; // mS/cm to properly scale
+  const areaCm2 = state.electrodeArea;
+
+  const cellResistance = gapCm / (conductivityMsCm * areaCm2 * 0.001); // approximation
+  state.voltage = Math.min(24.0, baseCellPotential + overpotential + (state.current * cellResistance)); // Capped at 24V power supply
+
   // Step 4: Calculate treatment time from charge loading
   // Q = I × t / V => t = Q × V / I
   const treatmentTimeSeconds = (state.targetChargeLoading * state.waterVolume) / state.current;
-  
-  // Step 5: Calculate expected aluminum dosage at treatment completion
-  state.aluminumDosage = calculateAluminumDosage(treatmentTimeSeconds);
-  
+
+  // Step 5: Calculate expected material dosage at treatment completion
+  state.aluminumDosage = calculateDosage(treatmentTimeSeconds); // variable rename pending, keeping state name for now to avoid broke links
+
   // Store kinetic model outputs for display
   state.currentDensity = currentDensity;
   state.chargeLoading = 0; // Will be updated during simulation
-  
+
   // Store factors for UI display
   state.treatmentTimeFactors = {
     currentDensity: currentDensity.toFixed(1) + ' A/m²',
     targetChargeLoading: state.targetChargeLoading.toFixed(1) + ' C/L',
     phEfficiency: (phEfficiency * 100).toFixed(0) + '%',
     conductivityEfficiency: (conductivityEfficiency * 100).toFixed(0) + '%',
-    aluminumDosage: state.aluminumDosage.toFixed(1) + ' mg/L'
+    aluminumDosage: state.aluminumDosage.toFixed(1) + ' mg/L',
+    energyConsumption: ((state.voltage * state.current * (treatmentTimeSeconds / 3600)) / 1000).toFixed(3) + ' kWh'
   };
-  
+
   state.estimatedTreatmentTime = Math.max(300, treatmentTimeSeconds); // Minimum 5 minutes
   state.elapsedTreatmentTime = 0;
   state.isTreated = false;
-  
+
   // Sync initial values with simulation state
   state.turbidity = Math.min(95, state.initialTurbidity / 5); // Scale NTU to % for visualization
   state.phLevel = state.initialPH;
   state.clarity = 100 - state.turbidity;
-  
+
   updatePredictionDisplay();
   updateFactorsDisplay();
 }
@@ -233,27 +240,27 @@ function updatePredictionDisplay() {
   if (!state.running && state.estimatedTreatmentTime === 0) {
     calculateTreatmentTime();
   }
-  
+
   const progressPercent = (state.elapsedTreatmentTime / state.estimatedTreatmentTime) * 100;
-  
+
   // Display estimated total time to complete treatment
   const hours = Math.floor(state.estimatedTreatmentTime / 3600);
   const minutes = Math.floor((state.estimatedTreatmentTime % 3600) / 60);
   let timeDisplay = '';
-  
+
   if (hours > 0) {
     timeDisplay = `${hours}h ${minutes}m`;
   } else {
     timeDisplay = `${minutes}m`;
   }
-  
+
   document.getElementById('countdownDisplay').textContent = timeDisplay;
-  
+
   // Update progress bar
   const progressBar = document.getElementById('treatmentProgress');
   progressBar.style.width = Math.min(100, progressPercent) + '%';
   document.getElementById('progressText').textContent = Math.round(progressPercent) + '%';
-  
+
   // Update progress bar color based on treatment stage
   if (progressPercent < 50) {
     progressBar.style.background = 'linear-gradient(90deg, #ff4757, #ffae57)'; // Red to Orange
@@ -272,6 +279,7 @@ function updateFactorsDisplay() {
     document.getElementById('factorAlDosage').textContent = state.treatmentTimeFactors.aluminumDosage;
     document.getElementById('factorPHEfficiency').textContent = state.treatmentTimeFactors.phEfficiency;
     document.getElementById('factorConductivityEfficiency').textContent = state.treatmentTimeFactors.conductivityEfficiency;
+    document.getElementById('factorEnergyConsumption').textContent = state.treatmentTimeFactors.energyConsumption;
   }
 }
 
@@ -284,21 +292,21 @@ function checkTreatmentCompletion() {
   // 1. Turbidity < 10% AND
   // 2. Clarity > 85% AND
   // 3. pH in acceptable range (6.5 - 8.5)
-  
+
   const turbidityThreshold = 10;
   const clarityThreshold = 85;
   const phMin = 6.5;
   const phMax = 8.5;
-  
+
   const turbidityOk = state.turbidity < turbidityThreshold;
   const clarityOk = state.clarity > clarityThreshold;
   const phOk = state.phLevel >= phMin && state.phLevel <= phMax;
-  
+
   if (turbidityOk && clarityOk && phOk) {
     if (!state.isTreated) {
       state.isTreated = true;
       state.elapsedTreatmentTime = state.estimatedTreatmentTime;
-      
+
       // Trigger completion animation
       if (typeof anime !== 'undefined') {
         animateTreatmentCompletion();
@@ -470,10 +478,10 @@ function drawParticlesSVG() {
     circle.setAttribute('cx', ion.x);
     circle.setAttribute('cy', ion.y);
     circle.setAttribute('r', 2.5);
-    circle.setAttribute('fill', ion.type === 'Al' 
-      ? `rgba(180, 220, 255, ${alpha})` 
+    circle.setAttribute('fill', ion.type === 'Al'
+      ? `rgba(180, 220, 255, ${alpha})`
       : `rgba(255, 180, 100, ${alpha})`);
-    circle.setAttribute('filter', 'drop-shadow(0 0 2px ' + 
+    circle.setAttribute('filter', 'drop-shadow(0 0 2px ' +
       (ion.type === 'Al' ? 'rgba(100, 200, 255, 0.5)' : 'rgba(255, 150, 80, 0.5)') + ')');
     particlesContainer.appendChild(circle);
   });
@@ -484,8 +492,8 @@ function drawParticlesSVG() {
     flocCircle.setAttribute('cx', floc.x);
     flocCircle.setAttribute('cy', floc.y);
     flocCircle.setAttribute('r', floc.size);
-    flocCircle.setAttribute('fill', floc.type === 'Al' 
-      ? 'rgba(200, 200, 220, 0.8)' 
+    flocCircle.setAttribute('fill', floc.type === 'Al'
+      ? 'rgba(200, 200, 220, 0.8)'
       : 'rgba(180, 130, 100, 0.8)');
     particlesContainer.appendChild(flocCircle);
 
@@ -522,55 +530,67 @@ function updateWaterQuality() {
   // Calculate real elapsed time increment (simulation seconds per real second)
   // At speed 1.0, each real second = 60 simulation seconds (1 minute)
   const simulationSecondsPerTick = 60 * state.speed;
-  
+
   // Track elapsed treatment time (in simulation seconds)
   state.elapsedTreatmentTime += simulationSecondsPerTick / 60; // Adjusting for ~60 FPS
-  
+
   // ========================================
   // KINETIC MODEL: Calculate current charge loading
   // ========================================
   const Q = calculateChargeLoading(state.elapsedTreatmentTime);
   state.chargeLoading = Q;
-  
+
   // ========================================
   // FIRST-ORDER KINETICS: C(Q) = C₀ × e^(-k×Q)
   // ========================================
-  
-  // Turbidity removal
-  const turbidityNTU = calculateConcentrationAtQ(
-    state.initialTurbidity, 
-    KINETIC_CONSTANTS.k_turbidity, 
+
+  // Turbidity removal based on user formula: ((Initial - Final) / Initial) * 100
+  // C_t = C_0 * e^(-k*Q) is the remaining concentration (Final)
+  const remainingTurbidity = calculateConcentrationAtQ(
+    state.initialTurbidity,
+    KINETIC_CONSTANTS.k_turbidity,
     Q
   );
-  state.turbidity = Math.max(5, Math.min(95, turbidityNTU / 5));
-  
+
+  // Calculate removal percentage using ((C_0 - C_t) / C_0) * 100
+  const turbidityRemovalPercent = ((state.initialTurbidity - remainingTurbidity) / state.initialTurbidity) * 100;
+
+  // Scale it for the visual representation (turbidity is out of 100 max)
+  state.turbidity = Math.max(0, Math.min(100, 100 - turbidityRemovalPercent));
+
   // Clarity is inverse of turbidity
-  state.clarity = Math.min(95, 100 - state.turbidity);
-  
+  state.clarity = Math.max(0, Math.min(100, 100 - state.turbidity));
+
   // TSS removal
   const currentTSS = calculateConcentrationAtQ(
-    state.initialTSS, 
-    KINETIC_CONSTANTS.k_TSS, 
+    state.initialTSS,
+    KINETIC_CONSTANTS.k_TSS,
     Q
   );
-  
-  // pH model: shifts towards optimal based on Al(OH)3 formation
+
+  // pH model: shifts towards optimal based on hydroxide formation
   const phShift = KINETIC_CONSTANTS.pH_shift_rate * Q;
-  if (state.initialPH > KINETIC_CONSTANTS.pH_optimal) {
-    state.phLevel = Math.max(KINETIC_CONSTANTS.pH_optimal, state.initialPH - phShift);
+  const optimal_pH = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_pH_optimal : KINETIC_CONSTANTS.Fe_pH_optimal;
+
+  if (state.initialPH > optimal_pH) {
+    state.phLevel = Math.max(optimal_pH, state.initialPH - phShift);
   } else {
-    state.phLevel = Math.min(KINETIC_CONSTANTS.pH_optimal, state.initialPH + phShift);
+    state.phLevel = Math.min(optimal_pH, state.initialPH + phShift);
   }
 
   // Anode dissolves using Faraday's Law
   // Calculate mass loss in grams
-  const massLossGrams = (state.current * state.elapsedTreatmentTime * KINETIC_CONSTANTS.Al_MOLAR_MASS) / 
-                        (KINETIC_CONSTANTS.Al_VALENCE * KINETIC_CONSTANTS.F);
-  // Approximate thickness loss (assuming electrode density ~2.7 g/cm³)
-  const volumeLossCm3 = massLossGrams / 2.7;
+  const M = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_MOLAR_MASS : KINETIC_CONSTANTS.Fe_MOLAR_MASS;
+  const z = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_VALENCE : KINETIC_CONSTANTS.Fe_VALENCE;
+  const density = state.anodeMaterial === 'Al' ? 2.7 : 7.87;
+
+  const massLossGrams = (state.current * state.elapsedTreatmentTime * M * state.currentEfficiency) /
+    (z * KINETIC_CONSTANTS.F);
+  // Approximate thickness loss
+  const volumeLossCm3 = massLossGrams / density;
   const thicknessLoss = volumeLossCm3 / state.electrodeArea;
   state.anodeThickness = Math.max(0.2, 1.0 - thicknessLoss * 100); // Scaled for visualization
-  
+
   // Trigger quality update animation every 500ms
   if (Math.floor(state.elapsedTreatmentTime * 10) % 5 === 0) {
     if (typeof anime !== 'undefined') {
@@ -578,10 +598,10 @@ function updateWaterQuality() {
       animatePredictionCountdown();
     }
   }
-  
+
   // Check if treatment is complete
   checkTreatmentCompletion();
-  
+
   updatePredictionDisplay();
 }
 
@@ -602,14 +622,24 @@ function setupEventListeners() {
     calculateTreatmentTime();
   });
 
-  // Electrode Area Event Listener
   document.getElementById('electrodeAreaSlider').addEventListener('input', (e) => {
     state.electrodeArea = parseFloat(e.target.value);
     document.getElementById('electrodeAreaValue').textContent = state.electrodeArea + ' cm²';
     calculateTreatmentTime();
   });
 
-  // Water Quality Parameter Event Listeners
+  document.getElementById('electrodeGapSlider').addEventListener('input', (e) => {
+    state.electrodeGap = parseFloat(e.target.value);
+    document.getElementById('electrodeGapValue').textContent = state.electrodeGap.toFixed(1) + ' cm';
+    calculateTreatmentTime();
+  });
+
+  document.getElementById('currentEfficiencySlider').addEventListener('input', (e) => {
+    state.currentEfficiency = parseFloat(e.target.value) / 100;
+    document.getElementById('currentEfficiencyValue').textContent = e.target.value + '%';
+    calculateTreatmentTime();
+  });
+
   document.getElementById('phSlider').addEventListener('input', (e) => {
     state.initialPH = parseFloat(e.target.value);
     document.getElementById('phInputValue').textContent = state.initialPH.toFixed(1);
@@ -625,6 +655,12 @@ function setupEventListeners() {
   document.getElementById('tssSlider').addEventListener('input', (e) => {
     state.initialTSS = parseFloat(e.target.value);
     document.getElementById('tssInputValue').textContent = state.initialTSS + ' mg/L';
+    calculateTreatmentTime();
+  });
+
+  document.getElementById('codSlider').addEventListener('input', (e) => {
+    state.initialCOD = parseFloat(e.target.value);
+    document.getElementById('codInputValue').textContent = state.initialCOD + ' mg/L';
     calculateTreatmentTime();
   });
 
@@ -644,78 +680,94 @@ function setupEventListeners() {
   document.getElementById('checkTimeBtn').addEventListener('click', () => {
     const timeValue = parseFloat(document.getElementById('checkTimeValue').value) || 60;
     const timeUnit = document.getElementById('checkTimeUnit').value;
-    
+
     // Convert to seconds
     let checkTimeSeconds = timeUnit === 'hours' ? timeValue * 3600 : timeValue * 60;
-    
+
     // ========================================
     // KINETIC MODEL CALCULATIONS
     // ========================================
-    
+
     // Calculate charge loading at the given time (C/L)
     const Q = calculateChargeLoading(checkTimeSeconds);
-    
+
     // Calculate progress percentage based on charge loading
     const progressPercent = Math.min(100, (Q / state.targetChargeLoading) * 100);
-    
-    // Calculate aluminum dosage at this time (mg/L)
-    const alDosage = calculateAluminumDosage(checkTimeSeconds);
-    
+
+    // Calculate material dosage at this time (mg/L)
+    const materialDosage = calculateDosage(checkTimeSeconds);
+
     // ========================================
     // FIRST-ORDER KINETICS: C(Q) = C₀ × e^(-k×Q)
     // ========================================
-    
-    // Turbidity removal (first-order kinetics)
-    const turbidityNTU = calculateConcentrationAtQ(
-      state.initialTurbidity, 
-      KINETIC_CONSTANTS.k_turbidity, 
+
+    // Turbidity removal (first-order kinetics with user formula)
+    const remainingTurbidity = calculateConcentrationAtQ(
+      state.initialTurbidity,
+      KINETIC_CONSTANTS.k_turbidity,
       Q
     );
-    // Convert NTU to % for display (scaled)
-    const predictedTurbidity = Math.max(5, Math.min(95, turbidityNTU / 5));
-    
+
+    // Calculate removal percentage using ((C_0 - C_t) / C_0) * 100
+    const turbidityRemovalPercent = ((state.initialTurbidity - remainingTurbidity) / state.initialTurbidity) * 100;
+
+    // Scale it for the visual representation (turbidity is out of 100 max)
+    const predictedTurbidity = Math.max(0, Math.min(100, 100 - turbidityRemovalPercent));
+
     // TSS removal (first-order kinetics)
-    const predictedTSS = Math.max(10, calculateConcentrationAtQ(
-      state.initialTSS, 
-      KINETIC_CONSTANTS.k_TSS, 
+    const predictedTSS = Math.max(0, calculateConcentrationAtQ(
+      state.initialTSS,
+      KINETIC_CONSTANTS.k_TSS,
       Q
     ));
-    
+
+    // COD removal (first-order kinetics with user formula)
+    const remainingCOD = calculateConcentrationAtQ(
+      state.initialCOD,
+      KINETIC_CONSTANTS.k_COD,
+      Q
+    );
+    // Calculate removal percentage using ((COD_0 - COD_t) / COD_0) * 100
+    const predictedCODRemovalPercent = ((state.initialCOD - remainingCOD) / state.initialCOD) * 100;
+
     // Clarity is inverse of turbidity
-    const predictedClarity = Math.min(95, 100 - predictedTurbidity);
-    
-    // pH model: shifts towards optimal based on Al(OH)3 formation
+    const predictedClarity = Math.max(0, Math.min(100, 100 - predictedTurbidity));
+
+    // pH model: shifts towards optimal based on hydroxide formation
     // pH shift depends on initial pH and charge loading
     const phShift = KINETIC_CONSTANTS.pH_shift_rate * Q;
+    const optimal_pH = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_pH_optimal : KINETIC_CONSTANTS.Fe_pH_optimal;
+
     let predictedPH = state.initialPH;
-    if (state.initialPH > KINETIC_CONSTANTS.pH_optimal) {
-      predictedPH = Math.max(KINETIC_CONSTANTS.pH_optimal, state.initialPH - phShift);
+    if (state.initialPH > optimal_pH) {
+      predictedPH = Math.max(optimal_pH, state.initialPH - phShift);
     } else {
-      predictedPH = Math.min(KINETIC_CONSTANTS.pH_optimal, state.initialPH + phShift);
+      predictedPH = Math.min(optimal_pH, state.initialPH + phShift);
     }
-    
+
     // Conductivity decreases due to ion consumption
     const conductivityLoss = state.conductivity * KINETIC_CONSTANTS.conductivity_loss_rate * Q;
     const predictedConductivity = Math.max(state.conductivity * 0.7, state.conductivity - conductivityLoss);
-    
+
     // Dissolved O2 increases due to H2 bubble aeration
     const o2Increase = KINETIC_CONSTANTS.O2_increase_rate * Q;
     const predictedO2 = Math.min(KINETIC_CONSTANTS.O2_saturation, state.initialO2 + o2Increase);
-    
+
     // Display results
-    const timeDisplay = timeUnit === 'hours' 
-      ? `${timeValue}h` 
+    const timeDisplay = timeUnit === 'hours'
+      ? `${timeValue}h`
       : `${timeValue}m`;
-    
+
     document.getElementById('checkedTimeDisplay').textContent = timeDisplay;
     document.getElementById('checkTurbidity').textContent = predictedTurbidity.toFixed(1) + '%';
     document.getElementById('checkClarity').textContent = predictedClarity.toFixed(1) + '%';
     document.getElementById('checkPH').textContent = predictedPH.toFixed(2);
     document.getElementById('checkTSS').textContent = Math.round(predictedTSS) + ' mg/L';
+    document.getElementById('checkCOD').textContent = predictedCODRemovalPercent.toFixed(1) + '%';
     document.getElementById('checkConductivity').textContent = Math.round(predictedConductivity) + ' µS/cm';
     document.getElementById('checkO2').textContent = predictedO2.toFixed(1) + ' mg/L';
     document.getElementById('checkProgressPercent').textContent = progressPercent.toFixed(1) + '%';
-    
+
     document.getElementById('timeCheckResults').style.display = 'block';
   });
 
@@ -728,16 +780,16 @@ function setupEventListeners() {
     state.running = true;
     document.getElementById('startBtn').disabled = true;
     document.getElementById('pauseBtn').disabled = false;
-    
+
     // Show calculating overlays for both sections
     document.getElementById('predictionSubtitle').textContent = 'Calculating...';
     document.getElementById('timeCalculatingOverlay').style.display = 'flex';
     document.getElementById('timeResults').style.display = 'none';
-    
+
     document.getElementById('qualitySubtitle').textContent = 'Analyzing water sample...';
     document.getElementById('calculatingOverlay').style.display = 'flex';
     document.getElementById('qualityResults').style.display = 'none';
-    
+
     // After 2 seconds, show treatment time
     setTimeout(() => {
       document.getElementById('timeCalculatingOverlay').style.display = 'none';
@@ -745,7 +797,7 @@ function setupEventListeners() {
       document.getElementById('predictionSubtitle').textContent = 'Based on current parameters:';
       showPredictedTime();
     }, 2000);
-    
+
     // After 3 seconds, show water quality results
     setTimeout(() => {
       document.getElementById('calculatingOverlay').style.display = 'none';
@@ -773,18 +825,18 @@ function setupEventListeners() {
     state.particles.ions = [];
     state.particles.flocs = [];
     state.particles.bubbles = [];
-    
+
     initializeImpurities();
     calculateTreatmentTime();
     updateBeakerVisualization();
     drawParticlesSVG();
-    
+
     // Reset treatment time section to initial state
     document.getElementById('predictionSubtitle').textContent = 'Click Start to calculate';
     document.getElementById('timeCalculatingOverlay').style.display = 'none';
     document.getElementById('timeResults').style.display = 'none';
     document.getElementById('countdownDisplay').textContent = '--';
-    
+
     // Reset water quality section to initial state
     document.getElementById('qualitySubtitle').textContent = 'Click Start to analyze water sample';
     document.getElementById('calculatingOverlay').style.display = 'none';
@@ -793,14 +845,16 @@ function setupEventListeners() {
     document.getElementById('clarityValue').textContent = '--';
     document.getElementById('phValue').textContent = '--';
     document.getElementById('tssValue').textContent = '--';
+    document.getElementById('codValue').textContent = '--';
     document.getElementById('conductivityValue').textContent = '--';
     document.getElementById('o2Value').textContent = '--';
     document.getElementById('turbidityBar').style.width = '0%';
     document.getElementById('clarityBar').style.width = '0%';
     document.getElementById('tssBar').style.width = '0%';
+    document.getElementById('codBar').style.width = '0%';
     document.getElementById('conductivityBar').style.width = '0%';
     document.getElementById('o2Bar').style.width = '0%';
-    
+
     // Reset time check results
     document.getElementById('timeCheckResults').style.display = 'none';
 
@@ -813,28 +867,28 @@ function setupEventListeners() {
 function showPredictedTime() {
   const hours = Math.floor(state.estimatedTreatmentTime / 3600);
   const minutes = Math.floor((state.estimatedTreatmentTime % 3600) / 60);
-  
+
   // Animate the time display
   const countdownEl = document.getElementById('countdownDisplay');
   let displayHours = 0;
   let displayMinutes = 0;
   const duration = 1500;
   const startTime = performance.now();
-  
+
   function updateTime(currentTime) {
     const elapsed = currentTime - startTime;
     const progress = Math.min(elapsed / duration, 1);
     const eased = 1 - Math.pow(1 - progress, 3);
-    
+
     displayHours = Math.round(hours * eased);
     displayMinutes = Math.round(minutes * eased);
-    
+
     if (displayHours > 0) {
       countdownEl.textContent = `${displayHours}h ${displayMinutes}m`;
     } else {
       countdownEl.textContent = `${displayMinutes}m`;
     }
-    
+
     if (progress < 1) {
       requestAnimationFrame(updateTime);
     } else {
@@ -851,36 +905,81 @@ function showPredictedTime() {
 
 // Show predicted final water quality with animation
 function showPredictedResults() {
-  const predictedTurbidity = 5;
-  const predictedClarity = 95;
-  const predictedPH = 6.8;
-  const predictedTSS = 10; // Target TSS after treatment (mg/L)
+  // Turbidity removal based on user formula
+  // Turbidity removal based on user formula
+  const initialTurbidityVal = parseFloat(state.initialTurbidity);
+  const targetRemainingTurbidity = calculateConcentrationAtQ(
+    initialTurbidityVal,
+    KINETIC_CONSTANTS.k_turbidity,
+    state.targetChargeLoading
+  );
+  const targetTurbidityRemovalPercent = ((initialTurbidityVal - targetRemainingTurbidity) / initialTurbidityVal) * 100;
+
+  // Math.round properly to avoid decimal animation errors
+  const predictedTurbidity = Math.round(Math.max(0, Math.min(100, 100 - targetTurbidityRemovalPercent)));
+
+  // Clarity is inverse of turbidity
+  // Clarity is inverse of turbidity
+  const predictedClarity = Math.round(Math.max(0, Math.min(100, 100 - predictedTurbidity)));
+
+  // pH model: shifts towards optimal
+  const optimal_pH = state.anodeMaterial === 'Al' ? KINETIC_CONSTANTS.Al_pH_optimal : KINETIC_CONSTANTS.Fe_pH_optimal;
+  const phShift = KINETIC_CONSTANTS.pH_shift_rate * state.targetChargeLoading;
+  let predictedPH = state.initialPH;
+  if (state.initialPH > optimal_pH) {
+    predictedPH = Math.max(optimal_pH, state.initialPH - phShift);
+  } else {
+    predictedPH = Math.min(optimal_pH, state.initialPH + phShift);
+  }
+
+  // TSS removal
+  const initialTSSVal = parseFloat(state.initialTSS);
+  const predictedTSS = Math.round(Math.max(0, calculateConcentrationAtQ(
+    initialTSSVal,
+    KINETIC_CONSTANTS.k_TSS,
+    state.targetChargeLoading
+  )));
+
+  // Calculate target COD removal based on target charge loading and user formula
+  // Calculate target COD removal based on target charge loading and user formula
+  const initialCODVal = parseFloat(state.initialCOD);
+  const targetRemainingCOD = calculateConcentrationAtQ(
+    initialCODVal,
+    KINETIC_CONSTANTS.k_COD,
+    state.targetChargeLoading
+  );
+  const targetCODRemovalPercent = Math.round(((initialCODVal - targetRemainingCOD) / initialCODVal) * 100);
+
   const predictedConductivity = state.conductivity * 0.85; // Slight reduction after treatment
   const predictedO2 = Math.min(12, state.initialO2 * 1.4); // O2 increases due to aeration
-  
+
   // Animate turbidity
   animateValue('turbidityValue', 0, predictedTurbidity, '%', 800);
   animateProgressBar('turbidityBar', predictedTurbidity, 800);
-  
+
   // Animate clarity
   animateValue('clarityValue', 0, predictedClarity, '%', 1000);
   animateProgressBar('clarityBar', predictedClarity, 1000);
-  
+
   // Animate pH
   animatePHValue('phValue', 7.0, predictedPH, 600);
   const phPercent = (predictedPH / 14) * 100;
   document.getElementById('phMarker').style.left = phPercent + '%';
-  
+
   // Animate TSS (from initial to target low value)
   animateValue('tssValue', state.initialTSS, predictedTSS, ' mg/L', 1200);
   const tssPercent = (predictedTSS / 1000) * 100; // Scale to max 1000 mg/L
   animateProgressBar('tssBar', tssPercent, 1200);
-  
+
+  // Animate COD Removal
+  animateValue('codValue', 0, targetCODRemovalPercent, '%', 1300);
+  animateProgressBar('codBar', targetCODRemovalPercent, 1300);
+
   // Animate Conductivity
   animateValue('conductivityValue', state.conductivity, Math.round(predictedConductivity), ' µS/cm', 1400);
   const conductivityPercent = (predictedConductivity / 2000) * 100; // Scale to max 2000 µS/cm
   animateProgressBar('conductivityBar', conductivityPercent, 1400);
-  
+
   // Animate Dissolved O2
   animateValueDecimal('o2Value', state.initialO2, predictedO2, ' mg/L', 1600);
   const o2Percent = (predictedO2 / 14) * 100; // Scale to max 14 mg/L
@@ -890,14 +989,14 @@ function showPredictedResults() {
 function animateValue(elementId, start, end, suffix, duration) {
   const element = document.getElementById(elementId);
   const startTime = performance.now();
-  
+
   function update(currentTime) {
     const elapsed = currentTime - startTime;
     const progress = Math.min(elapsed / duration, 1);
     const eased = 1 - Math.pow(1 - progress, 3); // easeOutCubic
     const current = Math.round(start + (end - start) * eased);
     element.textContent = current + suffix;
-    
+
     if (progress < 1) {
       requestAnimationFrame(update);
     }
@@ -908,13 +1007,13 @@ function animateValue(elementId, start, end, suffix, duration) {
 function animateProgressBar(elementId, targetWidth, duration) {
   const element = document.getElementById(elementId);
   const startTime = performance.now();
-  
+
   function update(currentTime) {
     const elapsed = currentTime - startTime;
     const progress = Math.min(elapsed / duration, 1);
     const eased = 1 - Math.pow(1 - progress, 3);
     element.style.width = (targetWidth * eased) + '%';
-    
+
     if (progress < 1) {
       requestAnimationFrame(update);
     }
@@ -925,14 +1024,14 @@ function animateProgressBar(elementId, targetWidth, duration) {
 function animatePHValue(elementId, start, end, duration) {
   const element = document.getElementById(elementId);
   const startTime = performance.now();
-  
+
   function update(currentTime) {
     const elapsed = currentTime - startTime;
     const progress = Math.min(elapsed / duration, 1);
     const eased = 1 - Math.pow(1 - progress, 3);
     const current = start + (end - start) * eased;
     element.textContent = current.toFixed(2);
-    
+
     if (progress < 1) {
       requestAnimationFrame(update);
     }
@@ -943,14 +1042,14 @@ function animatePHValue(elementId, start, end, duration) {
 function animateValueDecimal(elementId, start, end, suffix, duration) {
   const element = document.getElementById(elementId);
   const startTime = performance.now();
-  
+
   function update(currentTime) {
     const elapsed = currentTime - startTime;
     const progress = Math.min(elapsed / duration, 1);
     const eased = 1 - Math.pow(1 - progress, 3); // easeOutCubic
     const current = start + (end - start) * eased;
     element.textContent = current.toFixed(1) + suffix;
-    
+
     if (progress < 1) {
       requestAnimationFrame(update);
     }
@@ -964,7 +1063,7 @@ function updateAnodeInfo() {
   if (anodeLabel) {
     anodeLabel.innerHTML = '<div class="info-equation">Al → Al³⁺ + 3e⁻</div><div class="info-description">Aluminum oxidation (sacrificial anode)</div>';
   }
-  
+
   const cathodeLabel = document.querySelector('[data-cathode-info]');
   if (cathodeLabel) {
     cathodeLabel.innerHTML = '<div class="info-equation">2H₂O + 2e⁻ → H₂ + 2OH⁻</div><div class="info-description">Hydrogen evolution (iron cathode)</div>';
@@ -1053,7 +1152,7 @@ function initializeAnimations() {
   // SLIDER ANIMATIONS
   const sliders = document.querySelectorAll('.form-range');
   sliders.forEach(slider => {
-    slider.addEventListener('input', function() {
+    slider.addEventListener('input', function () {
       const valueLabel = this.parentElement.querySelector('.slider-value');
       if (valueLabel) {
         anime({
@@ -1069,7 +1168,7 @@ function initializeAnimations() {
   // BUTTON HOVER ANIMATIONS
   const buttons = document.querySelectorAll('.btn');
   buttons.forEach(btn => {
-    btn.addEventListener('mouseenter', function() {
+    btn.addEventListener('mouseenter', function () {
       if (!this.disabled) {
         anime({
           targets: this,
@@ -1080,7 +1179,7 @@ function initializeAnimations() {
       }
     });
 
-    btn.addEventListener('mouseleave', function() {
+    btn.addEventListener('mouseleave', function () {
       if (!this.disabled) {
         anime({
           targets: this,
@@ -1091,7 +1190,7 @@ function initializeAnimations() {
       }
     });
 
-    btn.addEventListener('click', function() {
+    btn.addEventListener('click', function () {
       if (!this.disabled) {
         // Ripple effect
         anime({
@@ -1116,7 +1215,7 @@ function animateWaterQualityUpdate() {
   if (turbidityBar) {
     const currentWidth = parseFloat(turbidityBar.style.width) || 0;
     const newWidth = state.turbidity;
-    
+
     anime({
       targets: turbidityBar,
       width: newWidth + '%',
@@ -1129,7 +1228,7 @@ function animateWaterQualityUpdate() {
   const clarityBar = document.getElementById('clarityBar');
   if (clarityBar) {
     const newWidth = state.clarity;
-    
+
     anime({
       targets: clarityBar,
       width: newWidth + '%',
@@ -1184,7 +1283,7 @@ function animatePredictionCountdown() {
   if (progressFill) {
     const remainingTime = Math.max(0, state.estimatedTreatmentTime - state.elapsedTreatmentTime);
     const progressPercent = (state.elapsedTreatmentTime / state.estimatedTreatmentTime) * 100;
-    
+
     anime({
       targets: progressFill,
       width: Math.min(100, progressPercent) + '%',
@@ -1231,7 +1330,7 @@ function animateTreatmentCompletion() {
 function init() {
   // Ensure simulation is stopped on page load
   state.running = false;
-  
+
   initializeImpurities();
   calculateTreatmentTime();
   updateBeakerVisualization();
@@ -1240,11 +1339,11 @@ function init() {
   updateAnodeInfo();
   drawParticlesSVG(); // Draw initial impurities
   setupEventListeners();
-  
+
   // Ensure buttons are in correct initial state
   document.getElementById('startBtn').disabled = false;
   document.getElementById('pauseBtn').disabled = true;
-  
+
   // Initialize animations (wrapped in try-catch to prevent errors)
   try {
     if (typeof anime !== 'undefined') {
@@ -1253,7 +1352,7 @@ function init() {
   } catch (e) {
     console.log('Animation init skipped:', e);
   }
-  
+
   console.log('Init complete, starting animation loop');
   animate();
 }

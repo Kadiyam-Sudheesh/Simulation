@@ -168,7 +168,7 @@ The water quality values are **fixed target values** representing typical electr
 
 | Parameter | Predicted Value | Scientific Basis |
 |-----------|----------------|------------------|
-| Turbidity | **5%** | EC typically achieves 90-95% turbidity removal |
+| Turbidity | **Varies** | Calculated via: `((Initial - Final) / Initial) * 100` |
 | Clarity | **95%** | Inverse of turbidity |
 | pH | **6.8** | EC tends to neutralize pH toward 6.5-7.5 range |
 
